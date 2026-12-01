@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ethereum "github.com/ethereum/go-ethereum"
@@ -59,6 +60,8 @@ const (
 	defaultReconnectBackoff = 5 * time.Second
 	// maxBackfill caps how many heights are fetched after a gap in the header subscription.
 	maxBackfill = 1000
+	// maxCooldownJobs caps how many exhausted blocks wait for a cooldown re-check.
+	maxCooldownJobs = 1000
 )
 
 // NewMetricsExporter creates a new exporter
@@ -100,6 +103,7 @@ type exporter struct {
 	// reconnectBackoff is the initial delay before re-subscribing after the subscription drops.
 	reconnectBackoff time.Duration
 	logger           zerolog.Logger
+	cooldownJobs     atomic.Int64
 }
 
 // ExportMetrics starts the block verification monitoring loop
@@ -358,7 +362,18 @@ func (e *exporter) verifyBlock(ctx context.Context, m *metrics.Metrics, blockQue
 		e.onVerified(m, "data", blockHeight, 0, false, 0)
 	}
 	m.AddInflightBlocks(e.chainID, -1)
-	time.AfterFunc(e.cooldown, func() { e.tryEnqueue(ctx, m, blockQueue, job{header: header}) })
+	// simplify: blocks beyond maxCooldownJobs are never re-checked and stay in the
+	// unsubmitted ranges until restart, even if DA catches up later. Upgrade path:
+	// periodically re-verify a bounded sample of Metrics.ranges instead of per-block timers.
+	if e.cooldownJobs.Add(1) > maxCooldownJobs {
+		e.cooldownJobs.Add(-1)
+		m.RecordVerifierDropped(e.chainID, "recheck_cap")
+		return
+	}
+	time.AfterFunc(e.cooldown, func() {
+		e.cooldownJobs.Add(-1)
+		e.tryEnqueue(ctx, m, blockQueue, job{header: header})
+	})
 }
 
 // verifyAttempt performs one bounded RPC attempt to verify the pending parts of a block
