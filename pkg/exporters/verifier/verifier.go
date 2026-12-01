@@ -200,14 +200,7 @@ func (e *exporter) ExportMetrics(ctx context.Context, m *metrics.Metrics) error 
 			}
 			lastHeight = max(lastHeight, height)
 
-			// send block to work pool, blocking until space is available
-			select {
-			case blockQueue <- job{header: header}:
-				// block queued successfully
-			case <-ctx.Done():
-				shutdown()
-				return nil
-			}
+			e.tryEnqueue(ctx, m, blockQueue, job{header: header})
 		}
 	}
 }
@@ -267,14 +260,21 @@ func (e *exporter) backfill(ctx context.Context, m *metrics.Metrics, blockQueue 
 	}
 }
 
-// enqueueAfter sends j to blockQueue after d without blocking the caller.
-func enqueueAfter(ctx context.Context, blockQueue chan<- job, d time.Duration, j job) {
-	time.AfterFunc(d, func() {
-		select {
-		case blockQueue <- j:
-		case <-ctx.Done():
+// tryEnqueue sends j without blocking so a saturated verifier never stalls the
+// header subscription or parks goroutines. A full queue drops the job.
+func (e *exporter) tryEnqueue(ctx context.Context, m *metrics.Metrics, q chan<- job, j job) {
+	if ctx.Err() != nil {
+		return
+	}
+	select {
+	case q <- j:
+	default:
+		if !j.start.IsZero() {
+			m.AddInflightBlocks(e.chainID, -1)
 		}
-	})
+		m.RecordVerifierDropped(e.chainID, "queue_full")
+		e.logger.Debug().Uint64("block_height", j.header.Number.Uint64()).Msg("verifier queue full, dropping job")
+	}
 }
 
 // processBlocks processes blocks from the queue
@@ -346,7 +346,7 @@ func (e *exporter) verifyBlock(ctx context.Context, m *metrics.Metrics, blockQue
 
 	if next := j.attempt + 1; next < len(e.retryIntervals) {
 		j.attempt = next
-		enqueueAfter(ctx, blockQueue, e.retryIntervals[next], j)
+		time.AfterFunc(e.retryIntervals[next], func() { e.tryEnqueue(ctx, m, blockQueue, j) })
 		return
 	}
 
@@ -358,7 +358,7 @@ func (e *exporter) verifyBlock(ctx context.Context, m *metrics.Metrics, blockQue
 		e.onVerified(m, "data", blockHeight, 0, false, 0)
 	}
 	m.AddInflightBlocks(e.chainID, -1)
-	enqueueAfter(ctx, blockQueue, e.cooldown, job{header: header})
+	time.AfterFunc(e.cooldown, func() { e.tryEnqueue(ctx, m, blockQueue, job{header: header}) })
 }
 
 // verifyAttempt performs one bounded RPC attempt to verify the pending parts of a block
