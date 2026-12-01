@@ -390,7 +390,7 @@ func (e *exporter) verifyAttempt(ctx context.Context, m *metrics.Metrics, logger
 
 	blockResultWithBlobs, err := e.evnodeClient.GetBlockWithBlobs(attemptCtx, blockHeight)
 	if err != nil {
-		logger.Warn().Err(err).Int("attempt", retries).Msg("failed to query block from ev-node")
+		logger.Debug().Err(err).Int("attempt", retries).Msg("failed to query block from ev-node")
 		return false
 	}
 
@@ -403,17 +403,17 @@ func (e *exporter) verifyAttempt(ctx context.Context, m *metrics.Metrics, logger
 
 		daBlockTime, err := e.celestiaClient.GetBlockTimestamp(attemptCtx, daHeight)
 		if err != nil {
-			logger.Warn().Err(err).Uint64("da_height", daHeight).Msg("failed to get da block timestamp")
+			logger.Debug().Err(err).Uint64("da_height", daHeight).Msg("failed to get da block timestamp")
 			return false
 		}
 
 		verified, err := verify(daHeight)
 		if err != nil {
-			logger.Warn().Err(err).Uint64("da_height", daHeight).Msg("verification failed")
+			logger.Debug().Err(err).Uint64("da_height", daHeight).Msg("verification failed")
 			return false
 		}
 		if !verified {
-			logger.Warn().Uint64("da_height", daHeight).Int("attempt", retries).Msg("verification failed, will retry")
+			logger.Debug().Uint64("da_height", daHeight).Int("attempt", retries).Msg("verification failed, will retry")
 			return false
 		}
 
