@@ -787,6 +787,9 @@ func TestMetrics_VerifierSelfObservability(t *testing.T) {
 		"test_verifier_backfilled_blocks_total",
 		"test_verifier_backfill_dropped_total",
 	}
+	dropped := func(reason string) float64 {
+		return getMetricValue(t, reg, "test_verifier_dropped_jobs_total", map[string]string{"chain_id": "chain", "reason": reason})
+	}
 
 	m.InitializeVerifierMetrics("chain")
 	for _, name := range names {
@@ -794,6 +797,8 @@ func TestMetrics_VerifierSelfObservability(t *testing.T) {
 		require.True(t, ok, name)
 		require.Zero(t, v, name)
 	}
+	require.Zero(t, dropped("queue_full"))
+	require.Zero(t, dropped("recheck_cap"))
 
 	m.SetVerifierQueueLength("chain", 7)
 	m.AddInflightBlocks("chain", 1)
@@ -804,6 +809,9 @@ func TestMetrics_VerifierSelfObservability(t *testing.T) {
 	m.RecordHeaderReceived("chain", time.Unix(1700000000, 0))
 	m.RecordBackfill("chain", 3)
 	m.RecordBackfillDropped("chain", 5)
+	m.RecordVerifierDropped("chain", "queue_full")
+	m.RecordVerifierDropped("chain", "queue_full")
+	m.RecordVerifierDropped("chain", "recheck_cap")
 
 	for name, want := range map[string]float64{
 		"test_verifier_queue_length":            7,
@@ -817,6 +825,8 @@ func TestMetrics_VerifierSelfObservability(t *testing.T) {
 		require.True(t, ok, name)
 		require.Equal(t, want, v, name)
 	}
+	require.Equal(t, 2.0, dropped("queue_full"))
+	require.Equal(t, 1.0, dropped("recheck_cap"))
 }
 
 func TestMetrics_CheckHealth(t *testing.T) {
