@@ -265,6 +265,14 @@ Blocks without transactions have only their header blob verified (`type="header"
 - **Labels**: `chain_id`
 - **Description**: Blocks skipped because a subscription gap was larger than the 1000-block backfill cap. The oldest blocks are dropped.
 
+### `ev_metrics_verifier_dropped_jobs_total`
+- **Type**: Counter
+- **Labels**: `chain_id`, `reason`
+- **Description**: Verification jobs dropped to bound resource usage, for example while DA submission is stalled.
+- **Reasons**:
+  - `queue_full`: the verifier queue was full when a new header, retry or cooldown re-check was enqueued, so the job was dropped instead of blocking. The block's status is unknown, so it is not recorded as missing.
+  - `recheck_cap`: a block ran out of retries while 1000 blocks were already waiting for the cooldown re-check. The block is not re-checked and stays counted in the unsubmitted ranges until the monitor restarts, even if DA catches up later.
+
 ### Health Endpoint
 
 `GET /health` returns `200 OK`, or `503` with a short plain-text reason when:
