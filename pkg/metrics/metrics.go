@@ -81,6 +81,8 @@ type Metrics struct {
 	VerifierBackfilledBlocksTotal *prometheus.CounterVec
 	// VerifierBackfillDroppedTotal tracks blocks skipped because a gap exceeded the backfill cap.
 	VerifierBackfillDroppedTotal *prometheus.CounterVec
+	// VerifierDroppedJobsTotal tracks verification jobs dropped to bound resource usage.
+	VerifierDroppedJobsTotal *prometheus.CounterVec
 
 	// health state read by the /health endpoint
 	subscriptionUp     atomic.Bool
@@ -402,6 +404,14 @@ func NewWithRegistry(namespace string, registerer prometheus.Registerer) *Metric
 				Help:      "total number of blocks skipped because a subscription gap exceeded the backfill cap",
 			},
 			[]string{"chain_id"},
+		),
+		VerifierDroppedJobsTotal: factory.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: namespace,
+				Name:      "verifier_dropped_jobs_total",
+				Help:      "total number of verification jobs dropped to bound resource usage (reason: queue_full, recheck_cap)",
+			},
+			[]string{"chain_id", "reason"},
 		),
 		ranges:               make(map[string][]*blockRange),
 		latestDaHeight:       make(map[string]uint64),
@@ -745,6 +755,8 @@ func (m *Metrics) InitializeVerifierMetrics(chainID string) {
 	m.LastHeaderReceivedTimestamp.WithLabelValues(chainID).Set(0)
 	m.VerifierBackfilledBlocksTotal.WithLabelValues(chainID).Add(0)
 	m.VerifierBackfillDroppedTotal.WithLabelValues(chainID).Add(0)
+	m.VerifierDroppedJobsTotal.WithLabelValues(chainID, "queue_full").Add(0)
+	m.VerifierDroppedJobsTotal.WithLabelValues(chainID, "recheck_cap").Add(0)
 }
 
 // SetVerifierQueueLength records the current verifier queue length.
@@ -770,6 +782,11 @@ func (m *Metrics) RecordBackfill(chainID string, enqueued uint64) {
 // RecordBackfillDropped counts blocks skipped because a gap exceeded the backfill cap.
 func (m *Metrics) RecordBackfillDropped(chainID string, dropped uint64) {
 	m.VerifierBackfillDroppedTotal.WithLabelValues(chainID).Add(float64(dropped))
+}
+
+// RecordVerifierDropped counts a verification job dropped for the given reason.
+func (m *Metrics) RecordVerifierDropped(chainID, reason string) {
+	m.VerifierDroppedJobsTotal.WithLabelValues(chainID, reason).Inc()
 }
 
 // SetSubscriptionUp records whether the block header subscription is currently established.
