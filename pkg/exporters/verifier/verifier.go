@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ethereum "github.com/ethereum/go-ethereum"
@@ -59,6 +60,8 @@ const (
 	defaultReconnectBackoff = 5 * time.Second
 	// maxBackfill caps how many heights are fetched after a gap in the header subscription.
 	maxBackfill = 1000
+	// maxCooldownJobs caps how many exhausted blocks wait for a cooldown re-check.
+	maxCooldownJobs = 1000
 )
 
 // NewMetricsExporter creates a new exporter
@@ -100,6 +103,7 @@ type exporter struct {
 	// reconnectBackoff is the initial delay before re-subscribing after the subscription drops.
 	reconnectBackoff time.Duration
 	logger           zerolog.Logger
+	cooldownJobs     atomic.Int64
 }
 
 // ExportMetrics starts the block verification monitoring loop
@@ -200,14 +204,7 @@ func (e *exporter) ExportMetrics(ctx context.Context, m *metrics.Metrics) error 
 			}
 			lastHeight = max(lastHeight, height)
 
-			// send block to work pool, blocking until space is available
-			select {
-			case blockQueue <- job{header: header}:
-				// block queued successfully
-			case <-ctx.Done():
-				shutdown()
-				return nil
-			}
+			e.tryEnqueue(ctx, m, blockQueue, job{header: header})
 		}
 	}
 }
@@ -267,14 +264,21 @@ func (e *exporter) backfill(ctx context.Context, m *metrics.Metrics, blockQueue 
 	}
 }
 
-// enqueueAfter sends j to blockQueue after d without blocking the caller.
-func enqueueAfter(ctx context.Context, blockQueue chan<- job, d time.Duration, j job) {
-	time.AfterFunc(d, func() {
-		select {
-		case blockQueue <- j:
-		case <-ctx.Done():
+// tryEnqueue sends j without blocking so a saturated verifier never stalls the
+// header subscription or parks goroutines. A full queue drops the job.
+func (e *exporter) tryEnqueue(ctx context.Context, m *metrics.Metrics, q chan<- job, j job) {
+	if ctx.Err() != nil {
+		return
+	}
+	select {
+	case q <- j:
+	default:
+		if !j.start.IsZero() {
+			m.AddInflightBlocks(e.chainID, -1)
 		}
-	})
+		m.RecordVerifierDropped(e.chainID, "queue_full")
+		e.logger.Debug().Uint64("block_height", j.header.Number.Uint64()).Msg("verifier queue full, dropping job")
+	}
 }
 
 // processBlocks processes blocks from the queue
@@ -346,7 +350,7 @@ func (e *exporter) verifyBlock(ctx context.Context, m *metrics.Metrics, blockQue
 
 	if next := j.attempt + 1; next < len(e.retryIntervals) {
 		j.attempt = next
-		enqueueAfter(ctx, blockQueue, e.retryIntervals[next], j)
+		time.AfterFunc(e.retryIntervals[next], func() { e.tryEnqueue(ctx, m, blockQueue, j) })
 		return
 	}
 
@@ -358,7 +362,18 @@ func (e *exporter) verifyBlock(ctx context.Context, m *metrics.Metrics, blockQue
 		e.onVerified(m, "data", blockHeight, 0, false, 0)
 	}
 	m.AddInflightBlocks(e.chainID, -1)
-	enqueueAfter(ctx, blockQueue, e.cooldown, job{header: header})
+	// simplify: blocks beyond maxCooldownJobs are never re-checked and stay in the
+	// unsubmitted ranges until restart, even if DA catches up later. Upgrade path:
+	// periodically re-verify a bounded sample of Metrics.ranges instead of per-block timers.
+	if e.cooldownJobs.Add(1) > maxCooldownJobs {
+		e.cooldownJobs.Add(-1)
+		m.RecordVerifierDropped(e.chainID, "recheck_cap")
+		return
+	}
+	time.AfterFunc(e.cooldown, func() {
+		e.cooldownJobs.Add(-1)
+		e.tryEnqueue(ctx, m, blockQueue, job{header: header})
+	})
 }
 
 // verifyAttempt performs one bounded RPC attempt to verify the pending parts of a block
@@ -375,7 +390,7 @@ func (e *exporter) verifyAttempt(ctx context.Context, m *metrics.Metrics, logger
 
 	blockResultWithBlobs, err := e.evnodeClient.GetBlockWithBlobs(attemptCtx, blockHeight)
 	if err != nil {
-		logger.Warn().Err(err).Int("attempt", retries).Msg("failed to query block from ev-node")
+		logger.Debug().Err(err).Int("attempt", retries).Msg("failed to query block from ev-node")
 		return false
 	}
 
@@ -388,17 +403,17 @@ func (e *exporter) verifyAttempt(ctx context.Context, m *metrics.Metrics, logger
 
 		daBlockTime, err := e.celestiaClient.GetBlockTimestamp(attemptCtx, daHeight)
 		if err != nil {
-			logger.Warn().Err(err).Uint64("da_height", daHeight).Msg("failed to get da block timestamp")
+			logger.Debug().Err(err).Uint64("da_height", daHeight).Msg("failed to get da block timestamp")
 			return false
 		}
 
 		verified, err := verify(daHeight)
 		if err != nil {
-			logger.Warn().Err(err).Uint64("da_height", daHeight).Msg("verification failed")
+			logger.Debug().Err(err).Uint64("da_height", daHeight).Msg("verification failed")
 			return false
 		}
 		if !verified {
-			logger.Warn().Uint64("da_height", daHeight).Int("attempt", retries).Msg("verification failed, will retry")
+			logger.Debug().Uint64("da_height", daHeight).Int("attempt", retries).Msg("verification failed, will retry")
 			return false
 		}
 

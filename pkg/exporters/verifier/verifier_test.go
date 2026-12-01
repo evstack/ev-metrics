@@ -317,6 +317,45 @@ func TestRetriesExhaustedRequeuesAfterCooldown(t *testing.T) {
 	if got := h.blocks.callCount(1); got != 3 {
 		t.Fatalf("expected 3 attempts, got %d", got)
 	}
+	if got := h.e.cooldownJobs.Load(); got != 0 {
+		t.Fatalf("expected no pending cooldown jobs, got %d", got)
+	}
+}
+
+func TestTryEnqueueDropsWhenQueueFull(t *testing.T) {
+	h := newHarness(1, nil)
+	queue := make(chan job, 1)
+	queue <- job{header: newHeader(1)}
+	h.m.AddInflightBlocks("chain", 1)
+
+	h.e.tryEnqueue(context.Background(), h.m, queue, job{header: newHeader(2), start: time.Now()})
+
+	if got := h.labeled(t, "verifier_dropped_jobs_total", "reason", "queue_full"); got != 1 {
+		t.Fatalf("expected 1 queue_full drop, got %v", got)
+	}
+	if got := h.metric(t, "verifier_inflight_blocks"); got != 0 {
+		t.Fatalf("expected inflight to be released, got %v", got)
+	}
+}
+
+func TestCooldownRecheckCapped(t *testing.T) {
+	h := newHarness(1, map[uint64]int{1: -1}, 0, time.Millisecond)
+	h.e.cooldown = 10 * time.Millisecond
+	h.e.cooldownJobs.Store(maxCooldownJobs)
+	queue, _ := h.startWorkers(t)
+
+	queue <- job{header: newHeader(1)}
+
+	eventually(t, "recheck not capped", func() bool {
+		return h.labeled(t, "verifier_dropped_jobs_total", "reason", "recheck_cap") == 1
+	})
+	time.Sleep(50 * time.Millisecond)
+	if got := h.blocks.callCount(1); got != 2 {
+		t.Fatalf("expected no re-check after cap, got %d attempts", got)
+	}
+	if got := h.e.cooldownJobs.Load(); got != maxCooldownJobs {
+		t.Fatalf("expected cooldown jobs to stay at cap, got %d", got)
+	}
 }
 
 func TestTxBlockVerifiesHeaderAndData(t *testing.T) {
