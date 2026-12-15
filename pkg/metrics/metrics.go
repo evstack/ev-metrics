@@ -2,7 +2,6 @@ package metrics
 
 import (
 	"fmt"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,35 +10,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
-// Metrics contains Prometheus metrics for DA verification failures
+// Metrics contains the Prometheus collectors shared by exporters.
 type Metrics struct {
-	// UnsubmittedRangeStart tracks the start of unsubmitted block ranges.
-	UnsubmittedRangeStart *prometheus.GaugeVec
-	// UnsubmittedRangeEnd tracks the end of unsubmitted block ranges.
-	UnsubmittedRangeEnd *prometheus.GaugeVec
-	// UnsubmittedBlocksTotal tracks the total number of unsubmitted blocks.
-	UnsubmittedBlocksTotal *prometheus.GaugeVec
 	// ReferenceBlockHeight tracks the block height for reference endpoint (sequencer).
 	ReferenceBlockHeight *prometheus.GaugeVec
 	// CurrentBlockHeight tracks the block height for target endpoints (operator nodes).
 	CurrentBlockHeight *prometheus.GaugeVec
 	// BlockHeightDrift tracks the drift between reference and target endpoints for a specific node.
 	BlockHeightDrift *prometheus.GaugeVec
-	// SubmissionDuration tracks DA blob submission duration percentiles over a rolling window.
-	// Only real observations are recorded, so quantiles are NaN while no submission is verified.
-	SubmissionDuration *prometheus.SummaryVec
-	// LastSubmissionDuration tracks the duration of the most recently verified submission.
-	LastSubmissionDuration *prometheus.GaugeVec
-	// SubmissionDaHeight tracks the DA height at which blocks were submitted.
-	SubmissionDaHeight *prometheus.GaugeVec
-	// SubmissionAttemptsTotal tracks the total number of submission attempts.
-	SubmissionAttemptsTotal *prometheus.CounterVec
-	// SubmissionFailuresTotal tracks the total number of failed submission attempts.
-	SubmissionFailuresTotal *prometheus.CounterVec
-	// LastSubmissionAttemptTime tracks the timestamp of the last submission attempt.
-	LastSubmissionAttemptTime *prometheus.GaugeVec
-	// LastSuccessfulSubmissionTime tracks the timestamp of the last successful submission.
-	LastSuccessfulSubmissionTime *prometheus.GaugeVec
 	// BlockTime tracks the time between consecutive blocks with histogram buckets for accurate SLO calculations.
 	BlockTime *prometheus.HistogramVec
 	// BlockTimeSummary tracks block time with percentiles over a rolling window.
@@ -69,18 +47,10 @@ type Metrics struct {
 	// ConsensusRpcEndpointErrors tracks consensus RPC endpoint errors by type.
 	ConsensusRpcEndpointErrors *prometheus.CounterVec
 
-	// VerifierQueueLength tracks the number of blocks waiting in the verifier queue.
-	VerifierQueueLength *prometheus.GaugeVec
-	// VerifierInflightBlocks tracks blocks between their first verification attempt and being verified or exhausted.
-	VerifierInflightBlocks *prometheus.GaugeVec
 	// WsReconnectsTotal tracks successful re-subscriptions of the block header WebSocket.
 	WsReconnectsTotal *prometheus.CounterVec
 	// LastHeaderReceivedTimestamp tracks the unix time at which the last header arrived from the subscription.
 	LastHeaderReceivedTimestamp *prometheus.GaugeVec
-	// VerifierBackfilledBlocksTotal tracks blocks enqueued to cover gaps in the header subscription.
-	VerifierBackfilledBlocksTotal *prometheus.CounterVec
-	// VerifierBackfillDroppedTotal tracks blocks skipped because a gap exceeded the backfill cap.
-	VerifierBackfillDroppedTotal *prometheus.CounterVec
 
 	// health state read by the /health endpoint
 	subscriptionUp     atomic.Bool
@@ -88,19 +58,10 @@ type Metrics struct {
 	subscriptionSince  atomic.Int64 // unix nanos of the first established subscription
 	lastHeaderReceived atomic.Int64 // unix nanos
 
-	// internal tracking to ensure we only record increasing DA heights
-	latestDaHeight map[string]uint64 // key: submission type ("header" or "data")
-
 	// internal tracking for block time calculation (uses arrival time for ms precision)
 	lastBlockArrivalTime map[string]time.Time // key: chainID
 
-	mu     sync.Mutex
-	ranges map[string][]*blockRange // key: blobType -> sorted slice of ranges
-}
-
-type blockRange struct {
-	start uint64
-	end   uint64
+	mu sync.Mutex
 }
 
 // New creates a new Metrics instance using the default Prometheus registry
@@ -112,30 +73,6 @@ func New(namespace string) *Metrics {
 func NewWithRegistry(namespace string, registerer prometheus.Registerer) *Metrics {
 	factory := promauto.With(registerer)
 	m := &Metrics{
-		UnsubmittedRangeStart: factory.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: namespace,
-				Name:      "unsubmitted_block_range_start",
-				Help:      "start of unsubmitted block range",
-			},
-			[]string{"chain_id", "blob_type", "range_id"},
-		),
-		UnsubmittedRangeEnd: factory.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: namespace,
-				Name:      "unsubmitted_block_range_end",
-				Help:      "end of unsubmitted block range",
-			},
-			[]string{"chain_id", "blob_type", "range_id"},
-		),
-		UnsubmittedBlocksTotal: factory.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: namespace,
-				Name:      "unsubmitted_blocks_total",
-				Help:      "total number of unsubmitted blocks",
-			},
-			[]string{"chain_id", "blob_type"},
-		),
 		ReferenceBlockHeight: factory.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Namespace: namespace,
@@ -159,38 +96,6 @@ func NewWithRegistry(namespace string, registerer prometheus.Registerer) *Metric
 				Help:      "block height difference between reference and target endpoints (positive = target behind, negative = target ahead)",
 			},
 			[]string{"chain_id", "target_endpoint"},
-		),
-		SubmissionDuration: factory.NewSummaryVec(
-			prometheus.SummaryOpts{
-				Namespace: namespace,
-				Name:      "submission_duration_seconds",
-				Help:      "da blob submission duration from block creation to da availability",
-				Objectives: map[float64]float64{
-					0.5:  0.05,
-					0.9:  0.01,
-					0.95: 0.01,
-					0.99: 0.001,
-				},
-				MaxAge:     60 * time.Second,
-				AgeBuckets: 6,
-			},
-			[]string{"chain_id", "type"},
-		),
-		LastSubmissionDuration: factory.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: namespace,
-				Name:      "last_submission_duration_seconds",
-				Help:      "duration from block creation to da availability of the most recently verified submission",
-			},
-			[]string{"chain_id", "type"},
-		),
-		SubmissionDaHeight: factory.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: namespace,
-				Name:      "submission_da_height",
-				Help:      "latest DA height for header and data submissions",
-			},
-			[]string{"chain_id", "type"},
 		),
 		BlockTime: factory.NewHistogramVec(
 			prometheus.HistogramOpts{
@@ -323,54 +228,6 @@ func NewWithRegistry(namespace string, registerer prometheus.Registerer) *Metric
 			},
 			[]string{"chain_id", "endpoint", "error_type"},
 		),
-		SubmissionAttemptsTotal: factory.NewCounterVec(
-			prometheus.CounterOpts{
-				Namespace: namespace,
-				Name:      "submission_attempts_total",
-				Help:      "total number of DA submission attempts",
-			},
-			[]string{"chain_id", "type"},
-		),
-		SubmissionFailuresTotal: factory.NewCounterVec(
-			prometheus.CounterOpts{
-				Namespace: namespace,
-				Name:      "submission_failures_total",
-				Help:      "total number of failed DA submission attempts",
-			},
-			[]string{"chain_id", "type"},
-		),
-		LastSubmissionAttemptTime: factory.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: namespace,
-				Name:      "last_submission_attempt_time",
-				Help:      "timestamp of the last DA submission attempt",
-			},
-			[]string{"chain_id", "type"},
-		),
-		LastSuccessfulSubmissionTime: factory.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: namespace,
-				Name:      "last_successful_submission_time",
-				Help:      "timestamp of the last successful DA submission",
-			},
-			[]string{"chain_id", "type"},
-		),
-		VerifierQueueLength: factory.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: namespace,
-				Name:      "verifier_queue_length",
-				Help:      "number of blocks waiting in the verifier queue",
-			},
-			[]string{"chain_id"},
-		),
-		VerifierInflightBlocks: factory.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: namespace,
-				Name:      "verifier_inflight_blocks",
-				Help:      "number of blocks being verified, including those waiting for a retry",
-			},
-			[]string{"chain_id"},
-		),
 		WsReconnectsTotal: factory.NewCounterVec(
 			prometheus.CounterOpts{
 				Namespace: namespace,
@@ -387,250 +244,10 @@ func NewWithRegistry(namespace string, registerer prometheus.Registerer) *Metric
 			},
 			[]string{"chain_id"},
 		),
-		VerifierBackfilledBlocksTotal: factory.NewCounterVec(
-			prometheus.CounterOpts{
-				Namespace: namespace,
-				Name:      "verifier_backfilled_blocks_total",
-				Help:      "total number of blocks backfilled after gaps in the header subscription",
-			},
-			[]string{"chain_id"},
-		),
-		VerifierBackfillDroppedTotal: factory.NewCounterVec(
-			prometheus.CounterOpts{
-				Namespace: namespace,
-				Name:      "verifier_backfill_dropped_total",
-				Help:      "total number of blocks skipped because a subscription gap exceeded the backfill cap",
-			},
-			[]string{"chain_id"},
-		),
-		ranges:               make(map[string][]*blockRange),
-		latestDaHeight:       make(map[string]uint64),
 		lastBlockArrivalTime: make(map[string]time.Time),
 	}
 
 	return m
-}
-
-// RecordSubmissionAttempt records a submission attempt and updates related metrics
-func (m *Metrics) RecordSubmissionAttempt(chainID, submissionType string, success bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Always record the attempt
-	m.SubmissionAttemptsTotal.WithLabelValues(chainID, submissionType).Inc()
-
-	if !success {
-		m.SubmissionFailuresTotal.WithLabelValues(chainID, submissionType).Inc()
-	}
-
-	// Record timestamp of this attempt
-	now := time.Now()
-	m.LastSubmissionAttemptTime.WithLabelValues(chainID, submissionType).Set(float64(now.Unix()))
-
-	if success {
-		m.LastSuccessfulSubmissionTime.WithLabelValues(chainID, submissionType).Set(float64(now.Unix()))
-	}
-}
-
-// RecordSubmissionDaHeight records the DA height only if it's higher than previously recorded
-func (m *Metrics) RecordSubmissionDaHeight(chainID, submissionType string, daHeight uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if submissionType != "header" && submissionType != "data" {
-		return
-	}
-	if daHeight > m.latestDaHeight[submissionType] {
-		m.latestDaHeight[submissionType] = daHeight
-		m.SubmissionDaHeight.WithLabelValues(chainID, submissionType).Set(float64(daHeight))
-	}
-}
-
-// RecordTotalMissingBlocks updates the total count of missing blocks metric.
-func (m *Metrics) RecordTotalMissingBlocks(chainID, blobType string) {
-	ranges := m.ranges[blobType]
-	total := uint64(0)
-	for _, r := range ranges {
-		total += r.end - r.start + 1 // inclusive count
-	}
-	m.UnsubmittedBlocksTotal.WithLabelValues(chainID, blobType).Set(float64(total))
-}
-
-// RecordMissingBlock records a block that is missing from Celestia
-func (m *Metrics) RecordMissingBlock(chainID, blobType string, blockHeight uint64) {
-	m.mu.Lock()
-	defer func() {
-		m.RecordTotalMissingBlocks(chainID, blobType)
-		m.mu.Unlock()
-	}()
-
-	ranges := m.ranges[blobType]
-	if ranges == nil {
-		ranges = []*blockRange{}
-	}
-
-	// find the position where this block should be inserted or merged
-	idx := m.findRangeIndex(ranges, blockHeight)
-
-	// check if block is already in a range
-	if idx < len(ranges) && blockHeight >= ranges[idx].start && blockHeight <= ranges[idx].end {
-		// block already tracked
-		return
-	}
-
-	// check if block extends an existing range
-	canMergeLeft := idx > 0 && ranges[idx-1].end+1 == blockHeight
-	canMergeRight := idx < len(ranges) && ranges[idx].start-1 == blockHeight
-
-	if canMergeLeft && canMergeRight {
-		// merge two ranges
-		leftRange := ranges[idx-1]
-		rightRange := ranges[idx]
-
-		m.deleteRange(chainID, blobType, leftRange)
-		m.deleteRange(chainID, blobType, rightRange)
-
-		// extend left range to include right range
-		leftRange.end = rightRange.end
-		m.updateRange(chainID, blobType, leftRange)
-
-		// remove right range from slice
-		m.ranges[blobType] = append(ranges[:idx], ranges[idx+1:]...)
-		return
-	}
-
-	if canMergeLeft {
-		// extend left range
-		leftRange := ranges[idx-1]
-		m.deleteRange(chainID, blobType, leftRange)
-		leftRange.end = blockHeight
-		m.updateRange(chainID, blobType, leftRange)
-		return
-	}
-
-	if canMergeRight {
-		// extend right range
-		rightRange := ranges[idx]
-		m.deleteRange(chainID, blobType, rightRange)
-		rightRange.start = blockHeight
-		m.updateRange(chainID, blobType, rightRange)
-		return
-	}
-
-	// create new range
-	newRange := &blockRange{
-		start: blockHeight,
-		end:   blockHeight,
-	}
-	// insert at idx
-	ranges = append(ranges[:idx], append([]*blockRange{newRange}, ranges[idx:]...)...)
-	m.updateRange(chainID, blobType, newRange)
-	m.ranges[blobType] = ranges
-}
-
-// RemoveVerifiedBlock removes a block from the missing ranges when it gets verified
-func (m *Metrics) RemoveVerifiedBlock(chainID, blobType string, blockHeight uint64) {
-	m.mu.Lock()
-	defer func() {
-		m.RecordTotalMissingBlocks(chainID, blobType)
-		m.mu.Unlock()
-	}()
-
-	ranges := m.ranges[blobType]
-	if ranges == nil {
-		return
-	}
-
-	// find the range containing this block
-	idx := m.findRangeIndex(ranges, blockHeight)
-	if idx >= len(ranges) {
-		return
-	}
-
-	r := ranges[idx]
-
-	// block not in any range, don't do anything.
-	if blockHeight < r.start || blockHeight > r.end {
-		return
-	}
-
-	// range contains only this block, delete it.
-	if r.start == r.end {
-		m.deleteRange(chainID, blobType, r)
-		// remove range from slice
-		m.ranges[blobType] = append(ranges[:idx], ranges[idx+1:]...)
-		return
-	}
-
-	// block is at start of range, shrink the range
-	if blockHeight == r.start {
-		// remove from start of range
-		m.deleteRange(chainID, blobType, r)
-		r.start++ // modify existing range
-		m.updateRange(chainID, blobType, r)
-		return
-	}
-
-	// block is at end of range, shrink the range
-	if blockHeight == r.end {
-		// remove from end of range
-		m.deleteRange(chainID, blobType, r)
-		r.end-- // modify existing range
-		m.updateRange(chainID, blobType, r)
-		return
-	}
-
-	// block is in middle of range, split into two ranges
-	oldEnd := r.end
-	m.deleteRange(chainID, blobType, r)
-
-	// update first range
-	r.end = blockHeight - 1
-	m.updateRange(chainID, blobType, r)
-
-	// create new range for the second part
-	newRange := &blockRange{
-		start: blockHeight + 1,
-		end:   oldEnd,
-	}
-	// insert after current range
-	ranges = append(ranges[:idx+1], append([]*blockRange{newRange}, ranges[idx+1:]...)...)
-	m.updateRange(chainID, blobType, newRange)
-
-	m.ranges[blobType] = ranges
-}
-
-func (m *Metrics) updateRange(chain, blobType string, r *blockRange) {
-	rangeID := m.rangeID(r)
-	m.UnsubmittedRangeStart.WithLabelValues(chain, blobType, rangeID).Set(float64(r.start))
-	m.UnsubmittedRangeEnd.WithLabelValues(chain, blobType, rangeID).Set(float64(r.end))
-}
-
-func (m *Metrics) deleteRange(chain, blobType string, r *blockRange) {
-	rangeID := m.rangeID(r)
-	m.UnsubmittedRangeStart.DeleteLabelValues(chain, blobType, rangeID)
-	m.UnsubmittedRangeEnd.DeleteLabelValues(chain, blobType, rangeID)
-}
-
-// findRangeIndex finds the index of the range containing blockHeight using sort.Search
-// Returns the index where blockHeight belongs (either in an existing range or insertion point)
-func (m *Metrics) findRangeIndex(ranges []*blockRange, blockHeight uint64) int {
-	// find the first range where start > blockHeight
-	idx := sort.Search(len(ranges), func(i int) bool {
-		return ranges[i].start > blockHeight
-	})
-
-	// if idx > 0, check if blockHeight is in the previous range
-	if idx > 0 && blockHeight <= ranges[idx-1].end {
-		return idx - 1
-	}
-
-	return idx
-}
-
-// rangeID generates the Prometheus label value for the range
-func (m *Metrics) rangeID(r *blockRange) string {
-	return fmt.Sprintf("%d-%d", r.start, r.end)
 }
 
 // RecordReferenceBlockHeight records the current block height of the reference endpoint
@@ -649,13 +266,6 @@ func (m *Metrics) RecordBlockHeightDrift(chainID, targetEndpoint string, referen
 	m.BlockHeightDrift.WithLabelValues(chainID, targetEndpoint).Set(float64(drift))
 }
 
-// RecordSubmissionDuration records the da submission duration for a given submission type
-func (m *Metrics) RecordSubmissionDuration(chainID, submissionType string, duration time.Duration) {
-	m.SubmissionDuration.WithLabelValues(chainID, submissionType).Observe(duration.Seconds())
-	m.LastSubmissionDuration.WithLabelValues(chainID, submissionType).Set(duration.Seconds())
-}
-
-// RecordBlockTime records the time between consecutive blocks using arrival time
 // uses wall clock time when blocks arrive for millisecond precision
 func (m *Metrics) RecordBlockTime(chainID string, arrivalTime time.Time) {
 	m.mu.Lock()
@@ -716,60 +326,14 @@ func (m *Metrics) RecordJsonRpcRequestDuration(chainID string, duration time.Dur
 	m.JsonRpcRequestDurationSummary.WithLabelValues(chainID).Observe(duration.Seconds())
 }
 
-// InitializeSubmissionMetrics pre-initializes submission-related metrics for all
-// known blob types so they are always visible in Prometheus output from startup,
-// regardless of whether any blocks have been processed yet.
-//
-// For Gauges and Counters, the label combination is registered at zero.
-// For the SubmissionDuration Summary, GetMetricWithLabelValues registers the
-// metric without making a fake observation — quantiles will show NaN and
-// count/sum will show 0, which accurately represents "no data yet".
-func (m *Metrics) InitializeSubmissionMetrics(chainID string) {
-	for _, blobType := range []string{"header", "data"} {
-		m.UnsubmittedBlocksTotal.WithLabelValues(chainID, blobType).Set(0)
-		m.SubmissionAttemptsTotal.WithLabelValues(chainID, blobType).Add(0)
-		m.SubmissionFailuresTotal.WithLabelValues(chainID, blobType).Add(0)
-		// Register the Summary without a fake observation so it is visible
-		// from startup while keeping quantile values accurate.
-		_, _ = m.SubmissionDuration.GetMetricWithLabelValues(chainID, blobType)
-	}
-}
-
-// InitializeVerifierMetrics pre-initializes the verifier self-observability metrics
-// so they are visible from startup. The last header timestamp stays 0 until the
-// first header arrives.
-func (m *Metrics) InitializeVerifierMetrics(chainID string) {
-	m.VerifierQueueLength.WithLabelValues(chainID).Set(0)
-	m.VerifierInflightBlocks.WithLabelValues(chainID).Set(0)
+func (m *Metrics) InitializeSubscriptionMetrics(chainID string) {
 	m.WsReconnectsTotal.WithLabelValues(chainID).Add(0)
 	m.LastHeaderReceivedTimestamp.WithLabelValues(chainID).Set(0)
-	m.VerifierBackfilledBlocksTotal.WithLabelValues(chainID).Add(0)
-	m.VerifierBackfillDroppedTotal.WithLabelValues(chainID).Add(0)
-}
-
-// SetVerifierQueueLength records the current verifier queue length.
-func (m *Metrics) SetVerifierQueueLength(chainID string, n int) {
-	m.VerifierQueueLength.WithLabelValues(chainID).Set(float64(n))
-}
-
-// AddInflightBlocks adjusts the in-flight verification gauge by delta.
-func (m *Metrics) AddInflightBlocks(chainID string, delta float64) {
-	m.VerifierInflightBlocks.WithLabelValues(chainID).Add(delta)
 }
 
 // RecordWsReconnect counts a re-established header subscription.
 func (m *Metrics) RecordWsReconnect(chainID string) {
 	m.WsReconnectsTotal.WithLabelValues(chainID).Inc()
-}
-
-// RecordBackfill counts blocks enqueued by a backfill.
-func (m *Metrics) RecordBackfill(chainID string, enqueued uint64) {
-	m.VerifierBackfilledBlocksTotal.WithLabelValues(chainID).Add(float64(enqueued))
-}
-
-// RecordBackfillDropped counts blocks skipped because a gap exceeded the backfill cap.
-func (m *Metrics) RecordBackfillDropped(chainID string, dropped uint64) {
-	m.VerifierBackfillDroppedTotal.WithLabelValues(chainID).Add(float64(dropped))
 }
 
 // SetSubscriptionUp records whether the block header subscription is currently established.

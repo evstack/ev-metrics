@@ -11,7 +11,7 @@ import (
 func main() {
 	rootCmd := &cobra.Command{
 		Use:   "ev-metrics",
-		Short: "DA monitoring tool for ev-node data availability",
+		Short: "EVM block and node monitoring",
 	}
 
 	rootCmd.AddCommand(cmd.NewMonitorCmd())
