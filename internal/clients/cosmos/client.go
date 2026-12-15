@@ -7,8 +7,8 @@ import (
 	"net"
 	"strings"
 
-	"github.com/cosmos/cosmos-sdk/types"
-	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
+	banktypes "cosmossdk.io/api/cosmos/bank/v1beta1"
+	base "cosmossdk.io/api/cosmos/base/v1beta1"
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -76,7 +76,7 @@ func NewClient(endpoint, token string, logger zerolog.Logger) (*Client, error) {
 }
 
 // GetBalance queries the balance of an address
-func (c *Client) GetBalance(ctx context.Context, address string) (types.Coins, error) {
+func (c *Client) GetBalance(ctx context.Context, address string) ([]*base.Coin, error) {
 	// simplify: the token is also sent over plaintext http:// endpoints (private in-cluster use);
 	// switch to grpc.WithPerRPCCredentials with RequireTransportSecurity to enforce TLS.
 	if c.token != "" {

@@ -5,7 +5,7 @@ import (
 	"net"
 	"testing"
 
-	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
+	banktypes "cosmossdk.io/api/cosmos/bank/v1beta1"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"

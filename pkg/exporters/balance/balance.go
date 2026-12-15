@@ -123,12 +123,10 @@ func (e *exporter) checkBalance(ctx context.Context, m *metrics.Metrics, clients
 
 		// record balances for each denom
 		for _, coin := range balances {
-			// convert cosmos math.Int to string then to big.Float
-			amountStr := coin.Amount.String()
-			amount, ok := new(big.Float).SetString(amountStr)
+			amount, ok := new(big.Int).SetString(coin.Amount, 10)
 			if !ok {
 				e.logger.Warn().
-					Str("amount", amountStr).
+					Str("amount", coin.Amount).
 					Str("denom", coin.Denom).
 					Msg("failed to parse balance amount")
 				continue
