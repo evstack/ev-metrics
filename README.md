@@ -1,14 +1,12 @@
 # EV Metrics
 
-Data Availability metrics and monitoring tool for evstack using Celestia DA. This tool monitors EVM block headers in real-time, queries ev-node for DA submission information, and verifies blob data on Celestia.
+Prometheus monitoring for EVM block production, node health, height drift and Celestia account balances.
 
 ## Features
 
 - Real-time EVM block header streaming
-- Automatic verification of header and data blobs on Celestia
-- Retry logic with exponential backoff for pending DA submissions
-- Prometheus metrics for tracking unverified block ranges
-- Streaming block verification of every new block
+- Block timing, receive delay and WebSocket health
+- Optional JSON-RPC health and block height drift monitoring
 - Account balance monitoring via Celestia consensus RPC with automatic failover
 
 ## Quick Start
@@ -29,12 +27,10 @@ go build -o ev-metrics
 
 ### Running the Monitor
 
-The monitor command streams EVM block headers and verifies DA submission on Celestia:
+The monitor subscribes to EVM headers over WebSocket. The default endpoint is `ws://localhost:8546`.
 
 ```bash
-./ev-metrics monitor \
-  --header-namespace testnet_header \
-  --data-namespace testnet_data
+./ev-metrics monitor
 ```
 
 
@@ -44,8 +40,6 @@ The Prometheus metrics server always runs. Use `--port` to change the port:
 
 ```bash
 ./ev-metrics monitor \
-  --header-namespace collect_testnet_header \
-  --data-namespace collect_testnet_data \
   --port 2112
 ```
 
@@ -53,18 +47,12 @@ Metrics will be available at `http://localhost:2112/metrics`
 
 ## Configuration
 
+When upgrading, remove `--evnode-addr`, `--header-namespace`, `--data-namespace`, `--celestia-url`, `--celestia-token` and `--verifier.workers` from startup commands. Remove alerts and dashboards that rely on DA submission, unsubmitted range or verifier metrics. Monitor DA inclusion separately on ev-node.
+
 ### Command-Line Flags
 
-**Required:**
-- `--header-namespace`: Header namespace (e.g. testnet_header )
-- `--data-namespace`: Data namespace (e.g. testnet_data )
-
-**Optional:**
-- `--evnode-addr`: ev-node Connect RPC address (default: `http://localhost:7331`)
 - `--evm-ws-url`: EVM client WebSocket URL (default: `ws://localhost:8546`)
 - `--evm-rpc-url`: EVM client JSON-RPC URL for health checks (optional, enables JSON-RPC monitoring)
-- `--celestia-url`: Celestia DA JSON-RPC URL (default: `http://localhost:26658`)
-- `--celestia-token`: Celestia authentication token (optional), sent as a `Bearer` token on all Celestia requests, including block timestamp lookups. Required when the celestia-node has auth enabled (the default).
 - `--duration`: Duration in seconds to stream (0 = infinite)
 - `--chain-id`: Chain identifier for metrics labels (default: "testnet")
 - `--port`: HTTP server port for metrics (default: 2112)
@@ -74,9 +62,8 @@ Metrics will be available at `http://localhost:2112/metrics`
 - `--polling-interval`: Polling interval in seconds for checking node block heights (default: 10)
 - `--balance.addresses`: Comma-separated Celestia addresses to monitor (enables balance checking)
 - `--balance.consensus-rpc-urls`: Comma-separated consensus RPC URLs for balance queries (required if balance.addresses is set)
-- `--balance.token`: Token sent as `x-token` gRPC metadata on every balance query, to every URL in `--balance.consensus-rpc-urls` (optional). Required by DA-proxy gRPC endpoints. Separate from `--celestia-token` so the DA token is not sent to third-party consensus nodes; set both from the same secret if they share it.
+- `--balance.token` sends an optional `x-token` to every configured balance gRPC endpoint.
 - `--balance.scrape-interval`: Balance check scrape interval in seconds (default: 30)
-- `--verifier.workers`: Number of concurrent workers for block verification (default: 50)
 - `--health-max-header-age`: Seconds without a new block header after which `/health` returns 503 (default: 0, which disables the age check so only the subscription state matters). See [Health Endpoint](#health-endpoint).
 - `--verbose`: Enable verbose (debug level) logging (default: false)
 - `--log-format`: Log output format, `console` (human-readable) or `json` (one JSON object per line, for Loki/ELK ingestion) (default: `console`)
@@ -85,11 +72,7 @@ Metrics will be available at `http://localhost:2112/metrics`
 
 ```bash
 ./ev-metrics monitor \
-  --header-namespace collect_testnet_header \
-  --data-namespace collect_testnet_data \
-  --evnode-addr "http://my-evnode:7331" \
-  --evm-ws-url "ws://my-evnode:8546" \
-  --celestia-url "http://my-celestia:26658"
+  --evm-ws-url "ws://my-evnode:8546"
 ```
 
 ### Example with JSON-RPC Health Monitoring
@@ -98,8 +81,6 @@ Enable JSON-RPC request duration monitoring by providing the `--evm-rpc-url` fla
 
 ```bash
 ./ev-metrics monitor \
-  --header-namespace collect_testnet_header \
-  --data-namespace collect_testnet_data \
   --evm-ws-url "ws://localhost:8546" \
   --evm-rpc-url "http://localhost:8545" \
   --jsonrpc-scrape-interval 10
@@ -113,8 +94,6 @@ Monitor native token balances for one or more Celestia addresses:
 
 ```bash
 ./ev-metrics monitor \
-  --header-namespace collect_testnet_header \
-  --data-namespace collect_testnet_data \
   --balance.addresses "celestia1abc...,celestia1def..." \
   --balance.consensus-rpc-urls "https://rpc.celestia.org,https://rpc-mocha.pops.one" \
   --balance.scrape-interval 30
@@ -132,60 +111,6 @@ For an authenticated DA-proxy endpoint, pass its token with `--balance.token`:
 ```
 
 ## Prometheus Metrics
-
-The following metrics are exposed:
-
-Blocks without transactions have only their header blob verified (`type="header"`). Blocks with transactions have both their header blob (`type="header"`) and data blob (`type="data"`) verified, and each outcome is recorded under its own type. Tx blocks now count under `type="header"` too, so header submission counts (`submission_*`, `unsubmitted_*`, DA height and duration) rise after upgrading. Each transaction block costs one extra Celestia request for its header blob. If retries are exhausted, only the blob types that are still unverified are recorded as missing. The header blob is matched by its signed-header content: ev-node publishes it inside a `DAHeaderEnvelope` carrying an extra envelope signature, which is ignored when comparing against the stored block. Because "missing" means a block could not be matched on Celestia after retries, not that a submission transaction failed, the `unsubmitted_*` and failure counts reflect verification outcomes rather than the sequencer's own pending-blob backlog.
-
-### `ev_metrics_unsubmitted_block_range_start`
-- **Type**: Gauge
-- **Labels**: `chain_id`, `blob_type`, `range_id`
-- **Description**: Start block height of unverified block ranges
-
-### `ev_metrics_unsubmitted_block_range_end`
-- **Type**: Gauge
-- **Labels**: `chain_id`, `blob_type`, `range_id`
-- **Description**: End block height of unverified block ranges
-
-### `ev_metrics_unsubmitted_blocks_total`
-- **Type**: Gauge
-- **Labels**: `chain_id`, `blob_type`
-- **Description**: Total number of unsubmitted blocks
-
-### `ev_metrics_submission_duration_seconds`
-- **Type**: Summary
-- **Labels**: `chain_id`, `type`
-- **Description**: DA blob submission duration from block creation to DA availability, over a 60-second rolling window. It only contains real observations, so the quantiles are `NaN` while no submission has been verified in the last 60 seconds. Use `ev_metrics_last_submission_duration_seconds` to see the latest value during quiet periods.
-
-### `ev_metrics_last_submission_duration_seconds`
-- **Type**: Gauge
-- **Labels**: `chain_id`, `type`
-- **Description**: Duration from block creation to DA availability of the most recently verified submission. It keeps its value until the next submission is verified and is absent until the first one.
-
-### `ev_metrics_submission_da_height`
-- **Type**: Gauge
-- **Labels**: `chain_id`, `type`
-- **Description**: Latest DA height for header and data submissions
-
-### `ev_metrics_submission_attempts_total`
-- **Type**: Counter
-- **Labels**: `chain_id`, `type`
-- **Description**: Total number of DA submission attempts (both successful and failed). Counted once per blob type per verification round, not once per RPC attempt. A block whose retries run out and which is re-verified after the cooldown starts a new round.
-
-### `ev_metrics_submission_failures_total`
-- **Type**: Counter
-- **Labels**: `chain_id`, `type`
-- **Description**: Total number of failed DA submission attempts. Counted once per blob type per verification round, not once per RPC attempt. A block whose retries run out and which is re-verified after the cooldown starts a new round.
-
-### `ev_metrics_last_submission_attempt_time`
-- **Type**: Gauge
-- **Labels**: `chain_id`, `type`
-- **Description**: Timestamp of the last DA submission attempt (Unix timestamp)
-
-### `ev_metrics_last_successful_submission_time`
-- **Type**: Gauge
-- **Labels**: `chain_id`, `type`
-- **Description**: Timestamp of the last successful DA submission (Unix timestamp)
 
 ### Block Time Metrics
 
@@ -220,7 +145,7 @@ Blocks without transactions have only their header blob verified (`type="header"
 ### `ev_metrics_block_receive_delay_seconds`
 - **Type**: Histogram
 - **Labels**: `chain_id`
-- **Description**: Delay between block creation (`header.Time`) and reception with histogram buckets. Only headers received from the subscription are observed (not backfilled ones), and negative values from clock skew are recorded as 0. `header.Time` has 1-second resolution, so the value is only accurate to about ±1s.
+- **Description**: Delay between block creation (`header.Time`) and reception with histogram buckets. Only headers received from the subscription are observed, and negative values from clock skew are recorded as 0. `header.Time` has 1-second resolution, so the value is only accurate to about ±1s.
 - **Buckets**: 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 30.0, 60.0 seconds
 
 ### `ev_metrics_block_receive_delay_slo_seconds`
@@ -233,17 +158,7 @@ Blocks without transactions have only their header blob verified (`type="header"
   - `0.95`: 5.0s
   - `0.99`: 10.0s
 
-### Verifier Self-Observability Metrics
-
-### `ev_metrics_verifier_queue_length`
-- **Type**: Gauge
-- **Labels**: `chain_id`
-- **Description**: Number of blocks waiting in the verifier queue, sampled every 10 seconds. A value that stays near the queue capacity (2 x `--verifier.workers`) means the verifier is falling behind.
-
-### `ev_metrics_verifier_inflight_blocks`
-- **Type**: Gauge
-- **Labels**: `chain_id`
-- **Description**: Blocks between their first verification attempt and being verified or running out of retries, including blocks waiting on a retry timer. A block re-queued after the cooldown is counted again.
+### WebSocket Subscription Metrics
 
 ### `ev_metrics_ws_reconnects_total`
 - **Type**: Counter
@@ -253,17 +168,7 @@ Blocks without transactions have only their header blob verified (`type="header"
 ### `ev_metrics_last_header_received_timestamp`
 - **Type**: Gauge
 - **Labels**: `chain_id`
-- **Description**: Unix timestamp in seconds of the last block header received from the subscription (backfilled headers are not counted). It is 0 until the first header arrives.
-
-### `ev_metrics_verifier_backfilled_blocks_total`
-- **Type**: Counter
-- **Labels**: `chain_id`
-- **Description**: Blocks enqueued after a gap in the header subscription (for example after a reconnect).
-
-### `ev_metrics_verifier_backfill_dropped_total`
-- **Type**: Counter
-- **Labels**: `chain_id`
-- **Description**: Blocks skipped because a subscription gap was larger than the 1000-block backfill cap. The oldest blocks are dropped.
+- **Description**: Unix timestamp in seconds of the last block header received from the subscription. It is 0 until the first header arrives.
 
 ### Health Endpoint
 
@@ -336,4 +241,4 @@ When `--balance.addresses` and `--balance.consensus-rpc-urls` are provided:
 
 ## Debug Logging
 
-Use the `--verbose` flag to set the application log level to debug. It is the single way to get debug output: per-block, per-poll (drift, balance, JSON-RPC health checks) and per-verification success messages. Warnings and errors are always logged.
+Use `--verbose` to enable debug logs for block arrivals and polling. Warnings and errors are always logged.

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	sdk "github.com/cosmos/cosmos-sdk/types"
-	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
+	banktypes "cosmossdk.io/api/cosmos/bank/v1beta1"
+	base "cosmossdk.io/api/cosmos/base/v1beta1"
 	"github.com/evstack/ev-metrics/pkg/metrics"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
@@ -22,11 +22,11 @@ type bankServer struct {
 }
 
 func (*bankServer) AllBalances(_ context.Context, req *banktypes.QueryAllBalancesRequest) (*banktypes.QueryAllBalancesResponse, error) {
-	amount := int64(100)
+	amount := "100"
 	if req.Address == "addr2" {
-		amount = 200
+		amount = "200"
 	}
-	return &banktypes.QueryAllBalancesResponse{Balances: sdk.NewCoins(sdk.NewInt64Coin("utia", amount))}, nil
+	return &banktypes.QueryAllBalancesResponse{Balances: []*base.Coin{{Denom: "utia", Amount: amount}}}, nil
 }
 
 type countingListener struct {
